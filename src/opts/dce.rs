@@ -314,7 +314,10 @@ pub fn dce(op: Ptr<Operation>, ctx: &mut Context) -> Result<IRStatus> {
                     // If the block is already erased, skip processing this block argument
                     continue;
                 }
-                let opd_idx = arg.find_index(ctx);
+                // An argument is queued once per use, so it may already be erased.
+                let Ok(opd_idx) = arg.try_find_index(ctx) else {
+                    continue;
+                };
                 let successor_operands = block
                     .uses(ctx)
                     .iter()
