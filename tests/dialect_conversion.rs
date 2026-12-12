@@ -14,18 +14,25 @@ use pliron::{
         types::{FunctionType, IntegerType, Signedness},
     },
     context::{Context, Ptr},
-    ident, init_env_logger_for_tests,
+    dialect::DialectName,
+    ident,
+    identifier::Identifier,
+    init_env_logger_for_tests,
     irbuild::{
         dialect_conversion::{
-            DialectConversion, DialectConversionRewriter, OperandsInfo, apply_dialect_conversion,
+            ConversionMode, ConversionTarget, DialectConversion, DialectConversionRewriter,
+            LegalizationAction, OperandsInfo, PassWrapper, apply_dialect_conversion,
+            apply_full_conversion, apply_partial_conversion,
         },
         inserter::Inserter,
         rewriter::Rewriter,
     },
     linked_list::ContainsLinkedList,
+    location::Location,
     op::Op,
     operation::Operation,
-    result::Result,
+    pass::{AnalysisManager, Pass},
+    result::{ErrorKind, Result},
     r#type::{TypeHandle, Typed},
     value::{DefiningEntity, Value},
 };
@@ -169,12 +176,10 @@ impl DialectConversion for WidthConversion {
     }
 }
 
-#[test]
-fn dialect_conversion_defs_before_uses() -> Result<()> {
-    init_env_logger_for_tests!();
-    let ctx = &mut Context::new();
-
-    let module = ModuleOp::new(ctx, ident!("dialect_conversion_test"));
+/// Module with one function, whose body is a 64-bit `test.producer`
+/// followed by a `test.consumer` of its result.
+fn producer_consumer_module(ctx: &mut Context, name: Identifier) -> (ModuleOp, Ptr<BasicBlock>) {
+    let module = ModuleOp::new(ctx, name);
     let func_type = FunctionType::get(ctx, vec![], vec![]);
     let func = FuncOp::new(ctx, ident!("defs_before_uses"), func_type);
     func.get_operation()
@@ -185,10 +190,242 @@ fn dialect_conversion_defs_before_uses() -> Result<()> {
     producer.get_operation().insert_at_back(body, ctx);
     let consumer = ConsumerOp::new(ctx, producer.get_result(ctx));
     consumer.get_operation().insert_at_back(body, ctx);
+    (module, body)
+}
+
+#[test]
+fn dialect_conversion_defs_before_uses() -> Result<()> {
+    init_env_logger_for_tests!();
+    let ctx = &mut Context::new();
+
+    let (module, _) = producer_consumer_module(ctx, ident!("dialect_conversion_test"));
 
     let mut conversion = WidthConversion::default();
     apply_dialect_conversion(ctx, &mut conversion, module.get_operation())?;
     assert!(conversion.saw_consumer);
+
+    Ok(())
+}
+
+fn producer_widths(ctx: &Context, block: Ptr<BasicBlock>) -> Vec<u32> {
+    block
+        .deref(ctx)
+        .iter(ctx)
+        .filter_map(|op| Operation::get_op::<ProducerOp>(op, ctx))
+        .map(|producer| value_width(ctx, producer.get_result(ctx)))
+        .collect()
+}
+
+fn producer_legal_up_to(max_width: u32) -> impl Fn(&Context, Ptr<Operation>) -> Option<bool> {
+    move |ctx, op| {
+        Operation::get_op::<ProducerOp>(op, ctx)
+            .map(|producer| value_width(ctx, producer.get_result(ctx)) <= max_width)
+    }
+}
+
+/// `builtin` legal, and `test.producer` legal up to `max_width` bits.
+fn producer_target(max_width: u32) -> Result<ConversionTarget> {
+    let mut target = ConversionTarget::new();
+    target.add_legal_dialect(DialectName::try_new("builtin")?);
+    target.add_dynamically_legal_op::<ProducerOp>(producer_legal_up_to(max_width));
+    Ok(target)
+}
+
+fn find_consumer(ctx: &Context, block: Ptr<BasicBlock>) -> Ptr<Operation> {
+    block
+        .deref(ctx)
+        .iter(ctx)
+        .find(|op| Operation::get_op::<ConsumerOp>(*op, ctx).is_some())
+        .expect("consumer missing")
+}
+
+#[test]
+fn dialect_conversion_full_conversion_leaves_legal_ops() -> Result<()> {
+    let ctx = &mut Context::new();
+    let (module, body) = producer_consumer_module(ctx, ident!("full_conversion"));
+
+    let mut target = producer_target(16)?;
+    target.add_legal_op::<ConsumerOp>();
+
+    let mut conversion = WidthConversion::default();
+    apply_full_conversion(ctx, &mut conversion, &target, module.get_operation())?;
+    // A legal op is not rewritten.
+    assert!(!conversion.saw_consumer);
+    assert_eq!(producer_widths(ctx, body), vec![16]);
+
+    Ok(())
+}
+
+#[test]
+fn dialect_conversion_full_conversion_names_op_left_illegal() -> Result<()> {
+    let ctx = &mut Context::new();
+    let target = || -> Result<ConversionTarget> {
+        let mut target = producer_target(8)?;
+        target.add_legal_op::<ConsumerOp>();
+        Ok(target)
+    };
+
+    let (module, body) = producer_consumer_module(ctx, ident!("full_conversion_fails"));
+    let mut conversion = WidthConversion::default();
+    let err = apply_full_conversion(ctx, &mut conversion, &target()?, module.get_operation())
+        .expect_err("a 16-bit producer is illegal");
+    assert!(matches!(err.kind, ErrorKind::VerificationFailed));
+    assert!(
+        err.to_string()
+            .contains("failed to legalize operation 'test.producer'")
+    );
+    assert_eq!(producer_widths(ctx, body), vec![16]);
+
+    // The same conversion run as a pass.
+    let (module, _) = producer_consumer_module(ctx, ident!("full_conversion_pass_fails"));
+    let mut pass = PassWrapper::new_with_target(
+        "width_conversion",
+        WidthConversion::default(),
+        target()?,
+        ConversionMode::Full,
+    );
+    let err = pass
+        .run(module.get_operation(), ctx, &mut AnalysisManager::default())
+        .err()
+        .expect("a 16-bit producer is illegal");
+    assert!(
+        err.to_string()
+            .contains("failed to legalize operation 'test.producer'")
+    );
+
+    Ok(())
+}
+
+#[test]
+fn dialect_conversion_unknown_and_illegal_ops() -> Result<()> {
+    let ctx = &mut Context::new();
+    let consumer_loc = Location::Named {
+        name: "consumer".to_string(),
+        child_loc: Box::new(Location::Unknown),
+    };
+
+    // Full conversion rejects an op of unknown legality, at its location.
+    let (module, body) = producer_consumer_module(ctx, ident!("unknown_full"));
+    find_consumer(ctx, body)
+        .deref_mut(ctx)
+        .set_loc(consumer_loc.clone());
+    let mut conversion = WidthConversion::default();
+    let err = apply_full_conversion(
+        ctx,
+        &mut conversion,
+        &producer_target(16)?,
+        module.get_operation(),
+    )
+    .expect_err("test.consumer has unknown legality");
+    assert!(conversion.saw_consumer);
+    assert!(
+        err.to_string()
+            .contains("failed to legalize operation 'test.consumer'")
+    );
+    assert_eq!(err.loc, consumer_loc);
+
+    // Partial conversion leaves it.
+    let (module, body) = producer_consumer_module(ctx, ident!("unknown_partial"));
+    let mut conversion = WidthConversion::default();
+    apply_partial_conversion(
+        ctx,
+        &mut conversion,
+        &producer_target(16)?,
+        module.get_operation(),
+    )?;
+    assert_eq!(producer_widths(ctx, body), vec![16]);
+
+    // Partial conversion rejects an illegal op.
+    let (module, _) = producer_consumer_module(ctx, ident!("illegal_partial"));
+    let mut target = producer_target(16)?;
+    target.add_illegal_op::<ConsumerOp>();
+    let mut conversion = WidthConversion::default();
+    let err = apply_partial_conversion(ctx, &mut conversion, &target, module.get_operation())
+        .expect_err("test.consumer is illegal");
+    assert!(err.to_string().contains(
+        "failed to legalize operation 'test.consumer' that was explicitly marked illegal"
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn dialect_conversion_target_precedence() -> Result<()> {
+    let ctx = &mut Context::new();
+    let (module, body) = producer_consumer_module(ctx, ident!("precedence"));
+    let module_op = module.get_operation();
+    let producer = body.deref(ctx).iter(ctx).next().expect("producer missing");
+    let consumer = find_consumer(ctx, body);
+    let builtin = DialectName::try_new("builtin")?;
+
+    // An op's own action wins over its dialect's.
+    let mut target = ConversionTarget::new();
+    target.add_illegal_dialect(DialectName::try_new("test")?);
+    target.add_legal_op::<ConsumerOp>();
+    assert!(target.is_legal(ctx, consumer).is_some());
+    assert!(target.is_illegal(ctx, producer));
+    assert_eq!(
+        target.get_op_action(&ProducerOp::get_opid_static()),
+        Some(LegalizationAction::Illegal)
+    );
+
+    // Without an action, legality is unknown.
+    assert_eq!(target.get_op_action(&ModuleOp::get_opid_static()), None);
+    assert!(target.is_legal(ctx, module_op).is_none());
+    assert!(!target.is_illegal(ctx, module_op));
+
+    // The unknown-op callback decides only for ops without an action.
+    target.mark_unknown_op_dynamically_legal(move |ctx, op| {
+        Some(Operation::get_opid(op, ctx).dialect == builtin)
+    });
+    assert!(target.is_legal(ctx, module_op).is_some());
+    assert_eq!(
+        target.get_op_action(&ModuleOp::get_opid_static()),
+        Some(LegalizationAction::Dynamic)
+    );
+    assert!(target.is_illegal(ctx, producer));
+
+    // A newer callback is asked first, and an older one when it returns `None`.
+    target.add_dynamically_legal_op::<ProducerOp>(|_, _| Some(false));
+    target.add_dynamically_legal_op::<ProducerOp>(|_, _| None);
+    assert!(target.is_illegal(ctx, producer));
+    target.add_dynamically_legal_op::<ProducerOp>(|_, _| Some(true));
+    assert!(target.is_legal(ctx, producer).is_some());
+
+    Ok(())
+}
+
+#[test]
+fn dialect_conversion_recursively_legal_op() -> Result<()> {
+    let ctx = &mut Context::new();
+
+    // Only an op already marked legal can be recursively legal.
+    let mut target = ConversionTarget::new();
+    let err = target
+        .mark_op_recursively_legal::<FuncOp>()
+        .expect_err("builtin.func is not marked legal");
+    assert!(matches!(err.kind, ErrorKind::InvalidArgument));
+
+    // Ops in a recursively legal function are neither converted nor checked.
+    let (module, body) = producer_consumer_module(ctx, ident!("recursively_legal"));
+    let mut target = producer_target(16)?;
+    target.add_illegal_op::<ConsumerOp>();
+    target.add_legal_op::<FuncOp>();
+    target.mark_op_recursively_legal::<FuncOp>()?;
+    let mut conversion = WidthConversion::default();
+    apply_full_conversion(ctx, &mut conversion, &target, module.get_operation())?;
+    assert!(!conversion.saw_consumer);
+    assert_eq!(producer_widths(ctx, body), vec![64]);
+
+    // A callback can decide that the function is not recursively legal.
+    let (module, body) = producer_consumer_module(ctx, ident!("not_recursively_legal"));
+    let mut target = producer_target(16)?;
+    target.add_legal_op::<ConsumerOp>();
+    target.add_legal_op::<FuncOp>();
+    target.mark_op_recursively_legal_if::<FuncOp>(|_, _| Some(false))?;
+    let mut conversion = WidthConversion::default();
+    apply_full_conversion(ctx, &mut conversion, &target, module.get_operation())?;
+    assert_eq!(producer_widths(ctx, body), vec![16]);
 
     Ok(())
 }
